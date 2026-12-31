@@ -2,9 +2,9 @@ name: Discord New Year Countdown
 
 on:
   schedule:
-    # Runs every 15 minutes on Dec 31 and Jan 1 (UTC)
-    - cron: '*/15 * 31 12 *'
-    - cron: '*/15 * 1 1 *'
+    # Runs every 5 minutes on Dec 31 and Jan 1 (UTC)
+    - cron: '*/5 * 31 12 *'
+    - cron: '*/5 * 1 1 *'
   workflow_dispatch:
 
 permissions:
@@ -18,7 +18,8 @@ jobs:
   post-message:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
           ref: main
 
@@ -28,7 +29,12 @@ jobs:
           WEBHOOK_URL_2: ${{ secrets.DISCORD_WEBHOOK_2 }}
         run: |
           python3 - << 'EOF'
-          import csv, os, urllib.request, urllib.error, json, time
+          import csv
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
           from datetime import datetime
           from zoneinfo import ZoneInfo
 
@@ -37,17 +43,49 @@ jobs:
           print(f"Current NL time: {now.strftime('%d-%m-%Y %H:%M:%S')}")
 
           sent_file = "sent.txt"
-          sent_ids = set()
+          sent_entries = set()
           if os.path.exists(sent_file):
               with open(sent_file, "r", encoding="utf-8") as sf:
-                  sent_ids = {line.strip() for line in sf if line.strip()}
+                  sent_entries = {line.strip() for line in sf if line.strip()}
 
           webhooks = [
-              url.strip() for url in [os.environ.get("WEBHOOK_URL_1"), os.environ.get("WEBHOOK_URL_2")]
+              url.strip()
+              for url in (
+                  os.environ.get("WEBHOOK_URL_1"),
+                  os.environ.get("WEBHOOK_URL_2"),
+              )
               if url and url.strip()
           ]
           if not webhooks:
               raise ValueError("No Discord webhooks configured!")
+
+          def send_with_retry(url: str, payload_bytes: bytes, label: str) -> bool:
+              for attempt in range(3):
+                  req = urllib.request.Request(
+                      url,
+                      data=payload_bytes,
+                      headers={
+                          "Content-Type": "application/json",
+                          "User-Agent": "DiscordWebhook/1.0",
+                      },
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as resp:
+                          print(f"Sent {label} (HTTP {resp.status})")
+                          return True
+                  except urllib.error.HTTPError as e:
+                      body = e.read().decode("utf-8", errors="replace")
+                      if e.code == 429:
+                          wait = float(e.headers.get("Retry-After", "2"))
+                          print(f"Rate limited on {label}, waiting {wait}s...")
+                          time.sleep(wait)
+                          continue
+                      print(f"FAILED {label} HTTP {e.code}: {body}")
+                      return False
+                  except Exception as e:
+                      print(f"FAILED {label}: {e}")
+                      return False
+              return False
 
           newly_sent = []
 
@@ -61,41 +99,53 @@ jobs:
                   nr = (row.get("Nr") or "").strip()
                   row_date = (row.get("Datum (NL)") or "").strip()
                   row_time = (row.get("Tijd (NL)") or "").strip()
+                  message = (row.get("Bericht (kopiëren naar Discord)") or "").strip()
 
-                  if not nr or not row_date or not row_time or nr in sent_ids:
+                  if not nr or not row_date or not row_time or not message:
                       continue
 
-                  scheduled_dt = datetime.strptime(f"{row_date} {row_time}", "%d-%m-%Y %H:%M").replace(tzinfo=tz)
+                  # Backward-compatible met oude sent.txt (alleen 'nr')
+                  if nr in sent_entries:
+                      continue
 
-                  if scheduled_dt <= now:
-                      payload = json.dumps({
-                          "content": row["Bericht (kopiëren naar Discord)"],
-                          "allowed_mentions": {"parse": ["everyone"]}
-                      }).encode("utf-8")
+                  if len(message) > 2000:
+                      print(f"Skipping #{nr}: message exceeds 2000 chars ({len(message)})")
+                      continue
 
-                      success = True
-                      for i, url in enumerate(webhooks, start=1):
-                          try:
-                              req = urllib.request.Request(
-                                  url,
-                                  data=payload,
-                                  headers={"Content-Type": "application/json", "User-Agent": "DiscordWebhook/1.0"}
-                              )
-                              with urllib.request.urlopen(req, timeout=15) as resp:
-                                  print(f"Sent message #{nr} ({row_date} {row_time}) to webhook #{i} (HTTP {resp.status})")
-                          except Exception as e:
-                              print(f"FAILED message #{nr} to webhook #{i}: {e}")
-                              success = False
-                              break
-                          time.sleep(1)
+                  try:
+                      scheduled_dt = datetime.strptime(
+                          f"{row_date} {row_time}", "%d-%m-%Y %H:%M"
+                      ).replace(tzinfo=tz)
+                  except ValueError as e:
+                      print(f"Skipping #{nr}: invalid date/time '{row_date} {row_time}' ({e})")
+                      continue
 
-                      if success:
-                          newly_sent.append(nr)
+                  if scheduled_dt > now:
+                      continue
+
+                  payload = json.dumps({
+                      "content": message,
+                      "allowed_mentions": {"parse": ["everyone"]},
+                  }).encode("utf-8")
+
+                  for i, url in enumerate(webhooks, start=1):
+                      key = f"{nr}:{i}"
+                      if key in sent_entries:
+                          continue
+
+                      if send_with_retry(url, payload, f"#{nr} -> webhook #{i}"):
+                          newly_sent.append(key)
+                          sent_entries.add(key)
+
+                      time.sleep(1)
 
           if newly_sent:
               with open(sent_file, "a", encoding="utf-8") as sf:
-                  for nr in newly_sent:
-                      sf.write(f"{nr}\n")
+                  for key in newly_sent:
+                      sf.write(f"{key}\n")
+              print(f"Logged {len(newly_sent)} new deliveries.")
+          else:
+              print("Nothing to send right now.")
           EOF
 
       - name: Save sent log
