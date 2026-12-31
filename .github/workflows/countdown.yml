@@ -1,103 +1,130 @@
-name: Discord New Year Countdown
 
-on:
-  schedule:
-    # Runs every 15 minutes on Dec 31 and Jan 1 (UTC)
-    - cron: '*/15 * 31 12 *'
-    - cron: '*/15 * 1 1 *'
-  workflow_dispatch:
+import csv
+import os
+import urllib.request
+import urllib.error
+import json
+import time
 
-permissions:
-  contents: write
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
-jobs:
-  post-message:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+tz = ZoneInfo("Europe/Amsterdam")
+now = datetime.now(tz)
 
-      - name: Check schedule and post to Discord
-        env:
-          WEBHOOK_URL_1: ${{ secrets.DISCORD_WEBHOOK }}
-          WEBHOOK_URL_2: ${{ secrets.DISCORD_WEBHOOK_2 }}
-        run: |
-          python3 - << 'EOF'
-          import csv, os, urllib.request, json, time
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
+print(f"Current NL time: {now.strftime('%d-%m-%Y %H:%M:%S')}")
 
-          tz = ZoneInfo("Europe/Amsterdam")
-          now = datetime.now(tz)
-          print(f"Current NL time: {now.strftime('%d-%m-%Y %H:%M:%S')}")
+# Read sent messages
+sent_file = "sent.txt"
+sent_ids = set()
 
-          # Lees welke berichten al zijn verstuurd
-          sent_file = "sent.txt"
-          sent_ids = set()
-          if os.path.exists(sent_file):
-              with open(sent_file, "r", encoding="utf-8") as sf:
-                  sent_ids = {line.strip() for line in sf if line.strip()}
+if os.path.exists(sent_file):
+    with open(sent_file, "r", encoding="utf-8") as sf:
+        sent_ids = {line.strip() for line in sf if line.strip()}
 
-          webhooks = [
-              url.strip() for url in [os.environ.get("WEBHOOK_URL_1"), os.environ.get("WEBHOOK_URL_2")]
-              if url and url.strip()
-          ]
+print(f"Already sent: {len(sent_ids)}")
 
-          newly_sent = []
+# Webhooks
+webhooks = [
+    url.strip()
+    for url in [
+        os.environ.get("WEBHOOK_URL_1"),
+        os.environ.get("WEBHOOK_URL_2")
+    ]
+    if url and url.strip()
+]
 
-          with open("schedule.csv", mode="r", encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f, delimiter=";")
+if not webhooks:
+    raise ValueError("No Discord webhooks configured!")
 
-            print("CSV columns:", reader.fieldnames)
+# Read CSV
+with open(
+    "schedule.csv",
+    mode="r",
+    encoding="utf-8-sig",
+    newline=""
+) as f:
 
-            required = ["Nr", "Datum (NL)", "Tijd (NL)","Bericht (kopiëren naar Discord)"]
+    reader = csv.DictReader(f, delimiter=";")
 
-            missing = [col for col in required if col not in (reader.fieldnames or [])]
+    required = [
+        "Nr",
+        "Datum (NL)",
+        "Tijd (NL)",
+        "Bericht (kopiëren naar Discord)"
+    ]
 
-            if missing:
-              raise ValueError(f"Missing CSV columns: {missing}")
+    missing = [c for c in required if c not in (reader.fieldnames or [])]
 
-              for row in reader:
-                  nr = (row.get("Nr") or "").strip()
-                  row_date = (row.get("Datum (NL)") or "").strip()
-                  row_time = (row.get("Tijd (NL)") or "").strip()
+    if missing:
+        raise ValueError(f"Missing CSV columns: {missing}")
 
-                  if not nr or not row_date or not row_time or nr in sent_ids:
-                      continue
+    rows = list(reader)
 
-                  # Zet datum + tijd uit CSV om naar datetime-object in NL tijdzone
-                  scheduled_dt = datetime.strptime(f"{row_date} {row_time}", "%d-%m-%Y %H:%M").replace(tzinfo=tz)
+print(f"CSV rows: {len(rows)}")
 
-                  # Verstuur als het geplande tijdstip is bereikt (of gepasseerd)
-                  if scheduled_dt <= now:
-                      payload = json.dumps({
-                          "content": row["Bericht (kopiëren naar Discord)"],
-                          "allowed_mentions": {"parse": ["everyone"]}
-                      }).encode("utf-8")
+newly_sent = []
 
-                      for i, url in enumerate(webhooks, start=1):
-                          req = urllib.request.Request(
-                              url,
-                              data=payload,
-                              headers={"Content-Type": "application/json", "User-Agent": "DiscordWebhook/1.0"}
-                          )
-                          urllib.request.urlopen(req)
-                          print(f"Sent message #{nr} ({row_date} {row_time}) to webhook #{i}")
-                          time.sleep(1)  # Voorkomt Discord rate-limits bij inhalen
+for row in rows:
+    nr = (row.get("Nr") or "").strip()
+    row_date = (row.get("Datum (NL)") or "").strip()
+    row_time = (row.get("Tijd (NL)") or "").strip()
 
-                      newly_sent.append(nr)
+    if not nr or not row_date or not row_time:
+        print(f"Skipping incomplete row: {row}")
+        continue
 
-          if newly_sent:
-              with open(sent_file, "a", encoding="utf-8") as sf:
-                  for nr in newly_sent:
-                      sf.write(f"{nr}\n")
-          EOF
+    if nr in sent_ids:
+        continue
 
-      - name: Save sent log
-        run: |
-          if [ -n "$(git status --porcelain sent.txt)" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@://github.com"
-            git add sent.txt
-            git commit -m "Log verzonden nieuwjaarsberichten"
-            git push
-          fi
+    scheduled_dt = datetime.strptime(
+        f"{row_date} {row_time}",
+        "%d-%m-%Y %H:%M"
+    ).replace(tzinfo=tz)
+
+    if scheduled_dt > now:
+        print(f"#{nr}: scheduled for {scheduled_dt}")
+        continue
+
+    print(f"Sending message #{nr}...")
+
+    payload = json.dumps({
+        "content": row["Bericht (kopiëren naar Discord)"],
+        "allowed_mentions": {"parse": ["everyone"]}
+    }).encode("utf-8")
+
+    success = True
+
+    for i, url in enumerate(webhooks, start=1):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "DiscordWebhook/1.0"
+                }
+            )
+
+            with urllib.request.urlopen(req, timeout=15) as response:
+                print(f"Webhook #{i}: HTTP {response.status}")
+
+        except Exception as e:
+            print(f"Webhook #{i} FAILED: {e}")
+            success = False
+            break
+
+        time.sleep(1)
+
+    if success:
+        newly_sent.append(nr)
+        sent_ids.add(nr)
+
+# Save successful messages
+if newly_sent:
+    with open(sent_file, "a", encoding="utf-8") as sf:
+        for nr in newly_sent:
+            sf.write(f"{nr}\n")
+
+print(f"Successfully processed: {len(newly_sent)}")
+print("Run completed.")
