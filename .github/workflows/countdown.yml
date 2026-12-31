@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write
+  actions: write   # nodig om de volgende run zelf te starten
 
 concurrency:
   group: countdown-discord
@@ -27,8 +28,9 @@ jobs:
         env:
           WEBHOOK_URL_1: ${{ secrets.DISCORD_WEBHOOK }}
           WEBHOOK_URL_2: ${{ secrets.DISCORD_WEBHOOK_2 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 - << 'EOF'
+          cat > "$RUNNER_TEMP/post.py" << 'EOF'
           import csv
           import json
           import os
@@ -148,13 +150,32 @@ jobs:
               print("Nothing to send right now.")
           EOF
 
-      - name: Save sent log
-        run: |
-          if [ -n "$(git status --porcelain sent.txt)" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add sent.txt
-            git commit -m "Log verzonden nieuwjaarsberichten [skip ci]"
-            git pull --rebase --autostash origin main
-            git push origin main
-          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 13:10 NL op 1 januari: ruim na het laatste bericht
+          END=$(date -u -d '2027-01-01 12:10' +%s)
+          # Een job mag max. 6 uur duren, dus na 5,5 uur geven we het stokje door
+          STOP=$(( $(date +%s) + 19800 ))
+
+          while true; do
+            git pull -q --rebase --autostash origin main || echo "pull mislukt, volgende ronde opnieuw"
+            python3 "$RUNNER_TEMP/post.py" || echo "verzenden mislukt, volgende ronde opnieuw"
+
+            if [ -n "$(git status --porcelain sent.txt)" ]; then
+              git add sent.txt
+              git commit -qm "Log verzonden nieuwjaarsberichten [skip ci]"
+              git pull -q --rebase --autostash origin main && git push -q origin main || echo "push mislukt"
+            fi
+
+            NOW=$(date +%s)
+            if [ "$NOW" -ge "$END" ]; then
+              echo "Klaar."
+              break
+            fi
+            if [ "$NOW" -ge "$STOP" ]; then
+              gh workflow run countdown.yml --ref main
+              break
+            fi
+            sleep 20
+          done
